@@ -14,9 +14,10 @@ Usage:
   darcs-spinoff --help
 
 PATH: a file or directory at REPO's top level. Builds in DEST a new repo, the spinoff,
-holding the PATHS with their whole history and nothing else, and takes the PATHS out of
-REPO. Everything is built and checked in a temporary directory first (kept if the run
-fails); REPO changes only at the end, and only if it got no new patch meanwhile.
+holding the PATHS with their whole history and nothing else (no tags: REPO's tags are
+versions of the whole REPO), and takes the PATHS out of REPO. Everything is built and
+checked in a temporary directory first (kept if the run fails); REPO changes only at the
+end, and only if it got no new patch meanwhile.
 
 Modes:
   default   REPO gets one more patch, "Remove PATHS, spun off to their own repo": every
@@ -75,7 +76,10 @@ PATHS patch get new hashes, recreated with their name and date.
 - **dependents**: the later patches that do not commute past a given patch.
 - **untangled**: a copy of REPO with every mixed patch split, so no patch
   crosses the PATHS' boundary.
-- **spinoff**: the new repo in DEST, with the PATHS' patches only.
+- **spinoff**: the new repo in DEST, with the PATHS' patches only, and no tags:
+  a darcs tag stands for the whole repo and depends on every earlier patch, so
+  REPO's tags would drag REPO's whole history along, and would name versions of
+  REPO, not of the PATHS.
 - **lost tag**: with `--prune`, a tag that contained one of the PATHS' patches;
   recreated with its name and date.
 
