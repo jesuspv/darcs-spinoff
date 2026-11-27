@@ -40,7 +40,7 @@ the same paths.
 Guarantees (checked before REPO changes; exit status 0 only when all hold):
   - spinoff tree == the PATHS of REPO
   - --prune: REPO's tree == its old tree without the PATHS (tracked files, by exact path)
-  - --prune: each recreated tag's tree == the old tag's tree without the PATHS
+  - --prune: each tag's tree == the old tag's tree without the PATHS
   - --prune: every patch keeps its date, every tag stays in place (no patch before a
     tag came after it), and with --exact-order every patch keeps its order
 --prune also lists its impact on REPO: what the split patches kept outside the PATHS,
@@ -254,9 +254,10 @@ def main():
     elif cmd == "taghash":
         ps = patches(a[0])
         print(ps[tag_index(ps, a[1])].get("hash"))
-    elif cmd == "lostorder":
-        lost = {line.strip() for line in open(a[1]) if line.strip()}
-        emit(p.findtext("name")[4:] for p in patches(a[0]) if is_tag(p) and p.findtext("name")[4:] in lost)
+    elif cmd == "tagorder":
+        # the tags of both logs, oldest first: rebase rewrites kept tags too, so all get checked
+        both = {p.findtext("name") for p in patches(a[1]) if is_tag(p)}
+        emit(p.findtext("name")[4:] for p in patches(a[0]) if is_tag(p) and p.findtext("name") in both)
     elif cmd == "dates":
         ok = {key(p) for p in patches(a[0])}
         fp = [p for p in patches(a[1]) if not is_tag(p)]
@@ -510,7 +511,7 @@ if [[ -n $PRUNE ]]; then
       for v in o:original n:parent; do
          (cd "$OUT/v${v%%:*}" && darcs-yes obliterate --all --hash "$(py taghash "$OUT/${v#*:}.xml" "$tag")")
       done
-   done < <(py lostorder "$OUT/original.xml" "$OUT/tags-lost" | tac)
+   done < <(py tagorder "$OUT/original.xml" "$OUT/parent.xml" | tac)
    py dates "$OUT/original.xml" "$OUT/parent.xml" || fail=1
    py tagpos "$OUT/original.xml" "$OUT/parent.xml" || fail=1
    py descents "$OUT/original.xml" "$OUT/parent.xml" "$EXACT" || fail=1
