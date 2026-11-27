@@ -12,7 +12,7 @@ Usage:
   darcs-spinoff [--prune] [--exact-order] [-y|--yes] REPO DEST PATH...
   darcs-spinoff --help
 
-PATH: a file or directory at REPO's top level. Builds in DEST a new repo, the child,
+PATH: a file or directory at REPO's top level. Builds in DEST a new repo, the spinoff,
 holding the PATHS with their whole history and nothing else, and takes the PATHS out of
 REPO. Everything is built and checked in a temporary directory first (kept if the run
 fails); REPO changes only at the end, and only if it got no new patch meanwhile.
@@ -34,11 +34,11 @@ Options:
                  tags (one more pull per run of patches the rebase left in order)
   -y, --yes      with --prune, rewrite REPO without asking
 
-The PATHS move to DEST as they are, untracked files included; the child keeps them at
+The PATHS move to DEST as they are, untracked files included; the spinoff keeps them at
 the same paths.
 
 Guarantees (checked before REPO changes; exit status 0 only when all hold):
-  - child tree == the PATHS of REPO
+  - spinoff tree == the PATHS of REPO
   - --prune: REPO's tree == its old tree without the PATHS (tracked files, by exact path)
   - --prune: each recreated tag's tree == the old tag's tree without the PATHS
   - --prune: every patch keeps its date, every tag stays in place (no patch before a
@@ -371,7 +371,7 @@ if [[ -z $PRUNE ]]; then   # the Remove patch needs an author, found the way dar
    [[ -s $REPO/_darcs/prefs/author || -n ${DARCS_EMAIL:-} || -n ${EMAIL:-} || -s ${HOME:-/nonexistent}/.darcs/author ]] \
       || die "no darcs author configured for the Remove patch (DARCS_EMAIL, ~/.darcs/author)"
 fi
-case $(cat "$REPO/_darcs/format") in   # the child and the new REPO in REPO's own patch format
+case $(cat "$REPO/_darcs/format") in   # the spinoff and the new REPO in REPO's own patch format
    *darcs-3*) FORMAT=--darcs-3 ;;
    *darcs-2*) FORMAT=--darcs-2 ;;
    *) FORMAT=--darcs-1 ;;
@@ -431,16 +431,16 @@ if [[ -s $OUT/mixed.tsv ]]; then
    suspended=$(darcs rebase log 2>/dev/null || true)
    ! grep -q '^patch' <<<"$suspended" || die "rebase left suspended patches in $OUT/untangled"
 fi
-log-xml "$OUT/untangled" "${PATHS[@]}" > "$OUT/dir-untangled.xml"   # the child's patches
+log-xml "$OUT/untangled" "${PATHS[@]}" > "$OUT/dir-untangled.xml"   # the spinoff's patches
 
-step "Building the child"
-darcs-quiet init "$FORMAT" "$OUT/child"
-cp "$OUT/boring" "$OUT/child/_darcs/prefs/boring"
-cd "$OUT/child"
-py hashes "$OUT/dir-untangled.xml" > "$OUT/child.hashes"
-m=$(hash-matches "$OUT/child.hashes")   # assigned first: a die inside $() would not stop the script
+step "Building the spinoff"
+darcs-quiet init "$FORMAT" "$OUT/spinoff"
+cp "$OUT/boring" "$OUT/spinoff/_darcs/prefs/boring"
+cd "$OUT/spinoff"
+py hashes "$OUT/dir-untangled.xml" > "$OUT/spinoff.hashes"
+m=$(hash-matches "$OUT/spinoff.hashes")   # assigned first: a die inside $() would not stop the script
 darcs-yes pull --all --matches "$m" "$OUT/untangled"
-[[ $(darcs log --count) -eq $(grep -c '<patch ' "$OUT/dir-untangled.xml") ]] || die "the child pulled patches outside $LABEL"
+[[ $(darcs log --count) -eq $(grep -c '<patch ' "$OUT/dir-untangled.xml") ]] || die "the spinoff pulled patches outside $LABEL"
 
 if [[ -n $PRUNE ]]; then
    step "Obliterating the patches of $LABEL"
@@ -481,7 +481,7 @@ fi
 
 step "Verifying"
 fail=0
-same-tree "child tree = $LABEL of REPO" <(py tree "$OUT/original" only "${PATHS[@]}") <(py tree "$OUT/child" without) || fail=1
+same-tree "spinoff tree = $LABEL of REPO" <(py tree "$OUT/original" only "${PATHS[@]}") <(py tree "$OUT/spinoff" without) || fail=1
 if [[ -n $PRUNE ]]; then
    for x in "${PATHS[@]}"; do [[ ! -e $OUT/parent/$x ]] || { echo "NOT gone from the parent: $x"; fail=1; }; done
    same-tree "parent tree = REPO without $LABEL" <(py tree "$OUT/original" without "${PATHS[@]}") <(py tree "$OUT/parent" without "${PATHS[@]}") || fail=1
@@ -543,7 +543,7 @@ if [[ -n $PRUNE ]]; then
 fi
 mkdir "$DEST"
 for x in "${PATHS[@]}"; do mv "$REPO/$x" "$DEST/$x"; done   # untracked files in them go along
-cp -a "$OUT/child/_darcs" "$DEST/_darcs"
+cp -a "$OUT/spinoff/_darcs" "$DEST/_darcs"
 if [[ -z $PRUNE ]]; then   # the PATHS are gone from the tree: record that, or put them back
    if ! darcs record --all -m "Remove $LABEL, spun off to their own repo" "${PATHS[@]}" </dev/null >>"$OUT/darcs.log" 2>&1; then
       for x in "${PATHS[@]}"; do mv "$DEST/$x" "$REPO/$x"; done
@@ -554,7 +554,7 @@ fi
 
 rm -rf "$OUT"
 step "Done"
-echo "child: $DEST$( (cd "$DEST" && darcs whatsnew -s >/dev/null 2>&1) && echo ' (with the unrecorded changes the PATHS had)')"
+echo "spinoff: $DEST$( (cd "$DEST" && darcs whatsnew -s >/dev/null 2>&1) && echo ' (with the unrecorded changes the PATHS had)')"
 if [[ -n $PRUNE ]]; then
    echo "REPO pruned; the original is in $backup, old -> new hashes in $REPO/_darcs/spinoff/rehashed.tsv"
 else

@@ -13,7 +13,7 @@ Usage:
   darcs-spinoff [--prune] [--exact-order] [-y|--yes] REPO DEST PATH...
   darcs-spinoff --help
 
-PATH: a file or directory at REPO's top level. Builds in DEST a new repo, the child,
+PATH: a file or directory at REPO's top level. Builds in DEST a new repo, the spinoff,
 holding the PATHS with their whole history and nothing else, and takes the PATHS out of
 REPO. Everything is built and checked in a temporary directory first (kept if the run
 fails); REPO changes only at the end, and only if it got no new patch meanwhile.
@@ -35,11 +35,11 @@ Options:
                  tags (one more pull per run of patches the rebase left in order)
   -y, --yes      with --prune, rewrite REPO without asking
 
-The PATHS move to DEST as they are, untracked files included; the child keeps them at
+The PATHS move to DEST as they are, untracked files included; the spinoff keeps them at
 the same paths.
 
 Guarantees (checked before REPO changes; exit status 0 only when all hold):
-  - child tree == the PATHS of REPO
+  - spinoff tree == the PATHS of REPO
   - --prune: REPO's tree == its old tree without the PATHS (tracked files, by exact path)
   - --prune: each recreated tag's tree == the old tag's tree without the PATHS
   - --prune: every patch keeps its date, every tag stays in place (no patch before a
@@ -75,7 +75,7 @@ PATHS patch get new hashes, recreated with their name and date.
 - **dependents**: the later patches that do not commute past a given patch.
 - **untangled**: a copy of REPO with every mixed patch split, so no patch
   crosses the PATHS' boundary.
-- **child**: the new repo in DEST, with the PATHS' patches only.
+- **spinoff**: the new repo in DEST, with the PATHS' patches only.
 - **lost tag**: with `--prune`, a tag that contained one of the PATHS' patches;
   recreated with its name and date.
 
@@ -87,7 +87,7 @@ PATHS patch get new hashes, recreated with their name and date.
    `amend --unrecord` the PATHS half and record it as `NAME [PATHS]` with P's
    date and author; unsuspend the rest at the end. The other half keeps P's
    name, date and author, so the tags still contain it.
-2. **Build the child** in an empty repo by pulling the PATHS' patches from the
+2. **Build the spinoff** in an empty repo by pulling the PATHS' patches from the
    untangled copy. A plain `darcs pull --matches 'touch PATH'` from REPO cannot
    do it: each mixed patch would come whole, with everything it depends on,
    which can be most of REPO.
@@ -103,7 +103,7 @@ PATHS patch get new hashes, recreated with their name and date.
    or (`--prune`, after asking) copy REPO to `REPO.bak-DATE` with
    `cp --reflink=auto`, check that no add, move or remove is pending (those live
    in `_darcs`), and swap in the new `_darcs`, keeping REPO's `prefs`. Then move
-   the PATHS to DEST and give DEST the child's `_darcs`. Only `_darcs` is
+   the PATHS to DEST and give DEST the spinoff's `_darcs`. Only `_darcs` is
    swapped, so the files darcs does not track stay where they are.
 
 Run time grows with the number of patches after the oldest mixed one (the
@@ -118,7 +118,7 @@ without; copies inside it are `cp -a`, so the only `darcs clone` is the first.
   `AGENTS.md`): it stays in REPO. The run lists each other half file by file;
   remove what only concerned the PATHS with a normal patch. Patch messages stay
   as history.
-- **The child's shared files**: the child only gets the PATHS. Write what it
+- **The spinoff's shared files**: the spinoff only gets the PATHS. Write what it
   needs from REPO's shared files (the conventions of the root `AGENTS.md`, a
   `boring` entry) as new patches there.
 - **Other clones** (`--prune`): they still have the old patches, and a pull never
@@ -128,7 +128,7 @@ without; copies inside it are `cp -a`, so the only `darcs clone` is the first.
   looking its new hash up again.
 - **Undo** (`--prune`): put `REPO.bak-DATE` back. Default mode: unrecord the
   `Remove` patch and move the PATHS back from DEST.
-- **The child at its root**: to have a single spun-off directory there,
+- **The spinoff at its root**: to have a single spun-off directory there,
   `darcs move DIR/* . && darcs record -m "Move DIR to the repo root"` (with
   `shopt -s dotglob` for its dotfiles).
 
@@ -147,7 +147,7 @@ Checked before anything is built, unless noted:
   the `_darcs` it replaces; this one is checked just before changing REPO.
 - A `REPO/_darcs.new` left by an interrupted run aborts the run: check it and
   remove it.
-- The child and the new REPO keep REPO's patch format (darcs-1, -2 or -3).
+- The spinoff and the new REPO keep REPO's patch format (darcs-1, -2 or -3).
 - A move across the PATHS' boundary aborts the run.
 - So does a mixed patch whose dependents include patches darcs marks as
   conflicting or duplicate (old merges): rebase cannot replay them. A PATH that
