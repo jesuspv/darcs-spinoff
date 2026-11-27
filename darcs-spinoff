@@ -241,7 +241,7 @@ def main():
         bad = [p.findtext("name") for p in patches(a[0])
                if any(e.get("conflict") == "true" or e.get("duplicate") == "true" for e in p.iter())]
         emit(bad)
-        sys.exit(1 if bad else 0)
+        sys.exit(3 if bad else 0)   # 3, not 1: a crash must not read as "not replayable"
     elif cmd == "lasthash":
         ps = patches(a[0])
         print(ps[-1].get("hash") if ps else "")
@@ -407,7 +407,9 @@ printf '%d patches touch %s, %d of them mixed\n' "$(grep -c '<patch ' "$OUT/dir.
 while IFS=$'\t' read -r key name; do
    h=$(py hash "$OUT/original.xml" "$key")
    (cd "$OUT/untangled" && darcs obliterate --dry-run --xml-output --summary --all --hash "$h" 2>>"$OUT/darcs.log") > "$OUT/deps.xml"
-   if ! py replayable "$OUT/deps.xml" > "$OUT/conflicted"; then
+   rc=0; py replayable "$OUT/deps.xml" > "$OUT/conflicted" || rc=$?
+   [[ $rc -eq 0 || $rc -eq 3 ]] || die "internal: checking the dependents of '$name' failed"
+   if [[ $rc -eq 3 ]]; then
       printf "%s: cannot split mixed patch '%s': %d of its dependents hold darcs conflicts or\n" "$SCRIPT_NAME" "$name" "$(wc -l < "$OUT/conflicted")" >&2
       printf "duplicates, which rebase cannot replay (leave out the PATH this patch touches):\n" >&2
       head -10 "$OUT/conflicted" | sed 's/^/  /' >&2
