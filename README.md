@@ -41,7 +41,7 @@ and replaces kept, restricted to the PATHS. The PATHS move to DEST as they are, 
 files included; the spinoff keeps them at the same paths.
 
 Guarantees (checked before REPO changes; exit status 0 only when all hold):
-  - spinoff tree == the PATHS of REPO
+  - spinoff tree == the PATHS of REPO, and the spinoff passes darcs check
   - --prune: REPO's tree == its old tree without the PATHS (tracked files, by exact path)
   - --prune: each tag's tree == the old tag's tree without the PATHS
   - --prune: every patch keeps its date, every tag stays in place (no patch before a
