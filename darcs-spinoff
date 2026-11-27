@@ -1,0 +1,562 @@
+#!/usr/bin/env bash
+
+set -o errexit -o nounset -o pipefail
+
+SCRIPT_NAME=$(basename "$(readlink -f "${BASH_SOURCE[0]}")")
+
+help() {
+   cat <<'EOF'
+darcs-spinoff - git subtree split mimic for darcs, optionally pruning the parent's history
+
+Usage:
+  darcs-spinoff [--prune] [--exact-order] [-y|--yes] REPO DEST PATH...
+  darcs-spinoff --help
+
+PATH: a file or directory at REPO's top level. Builds in DEST a new repo, the child,
+holding the PATHS with their whole history and nothing else, and takes the PATHS out of
+REPO. Everything is built and checked in a temporary directory first (kept if the run
+fails); REPO changes only at the end, and only if it got no new patch meanwhile.
+
+Modes:
+  default   REPO gets one more patch, "Remove PATHS, spun off to their own repo": every
+            hash is kept, and the PATHS' history stays in REPO (clone it with
+            darcs clone --lazy to leave that history behind).
+  --prune   the PATHS' patches leave REPO's history. Mixed patches (touching the PATHS
+            and something else) are split, and a changed patch is a new patch: they,
+            every patch depending on them and the tags that contained a PATHS patch get
+            new hashes, so other clones of REPO must then be replaced. Asks before
+            rewriting REPO when any hash changes (-y, --yes: do not ask), keeps the
+            original in REPO.bak-DATE, and appends old -> new hashes to
+            REPO/_darcs/spinoff/rehashed.tsv.
+
+Options:
+  --exact-order  with --prune, keep the original order of every patch, not only of the
+                 tags (one more pull per run of patches the rebase left in order)
+  -y, --yes      with --prune, rewrite REPO without asking
+
+The PATHS move to DEST as they are, untracked files included; the child keeps them at
+the same paths.
+
+Guarantees (checked before REPO changes; exit status 0 only when all hold):
+  - child tree == the PATHS of REPO
+  - --prune: REPO's tree == its old tree without the PATHS (tracked files, by exact path)
+  - --prune: each recreated tag's tree == the old tag's tree without the PATHS
+  - --prune: every patch keeps its date, every tag stays in place (no patch before a
+    tag came after it), and with --exact-order every patch keeps its order
+--prune also lists its impact on REPO: what the split patches kept outside the PATHS,
+file by file, and how many patches get a new hash.
+
+See README.md for how it works, its limits, and darcs gotchas.
+EOF
+}
+
+# patch log parsing, kept in this file so the script stays self-contained
+PY_SRC=$(cat <<'PYTHON'
+"""Helpers for darcs-spinoff: parse `darcs log --xml-output`. Patches are keyed by
+(author, date, name), which --keep-date preserves across rebase while hashes change."""
+
+import json
+import re
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
+
+
+def patches(path):
+    """Patches of an xml log, oldest first."""
+    # darcs does not escape control chars (a NUL in a comment): invalid XML
+    text = re.sub(r"[\x00-\x08\x0b\x0c\x0e-\x1f]", "", open(path, encoding="utf-8", errors="replace").read())
+    return list(reversed(ET.fromstring(text).findall("patch")))
+
+
+def key(p):
+    return json.dumps([p.get("author"), p.get("date"), p.findtext("name")])
+
+
+def keymap(path):
+    out = {}
+    for p in patches(path):
+        k = key(p)
+        if k in out:
+            sys.exit(f"duplicate patch key {k}")
+        out[k] = p.get("hash")
+    return out
+
+
+def touched(p):
+    """Every path a patch's summary names (moves give both ends)."""
+    paths = []
+    for e in p.iter():
+        if e.tag == "move":
+            paths += [e.get("from"), e.get("to")]
+        elif e.tag.endswith(("_file", "_directory")):
+            paths.append((e.text or "").strip())
+    return [x.removeprefix("./") for x in paths if x]
+
+
+def is_tag(p):
+    return p.findtext("name").startswith("TAG ")
+
+
+def inside(x, paths):
+    return any(x == d or x.startswith(d + "/") for d in paths)
+
+
+def diagnose(xml, *paths):
+    for p in patches(xml):
+        for e in p.iter("move"):
+            ends = [inside(x.removeprefix("./"), paths) for x in (e.get("from"), e.get("to"))]
+            if ends[0] != ends[1]:
+                sys.exit(f"move across the PATHS boundary in '{p.findtext('name')}': not handled")
+        if not all(inside(x, paths) for x in touched(p)):
+            print(f"{key(p)}\t{p.findtext('name')}")
+
+
+def plan(orig, base, lost, work):
+    """Ranges of base patches between the original's tags, in the original's order:
+    plan.tsv rows i, lost|kept|rest, tag, date, author; seg-i holds range i's hashes."""
+    lost = {line.strip() for line in open(lost) if line.strip()}
+    bm, seg, i = keymap(base), [], 0
+    with open(f"{work}/plan.tsv", "w") as out:
+        for p in patches(orig) + [None]:
+            if p is not None and not is_tag(p):
+                if key(p) in bm:
+                    seg.append(bm[key(p)])
+                continue
+            open(f"{work}/seg-{i}", "w").write("".join(h + "\n" for h in seg))
+            if p is None:
+                out.write(f"{i}\trest\t\t\t\n")
+            else:
+                tag = p.findtext("name")[4:]
+                kind = "lost" if tag in lost else "kept"
+                out.write(f"{i}\t{kind}\t{tag}\t{p.get('date')}\t{p.get('author')}\n")
+            seg, i = [], i + 1
+
+
+def tag_index(ps, tag):
+    return next(i for i, p in enumerate(ps) if is_tag(p) and p.findtext("name") == "TAG " + tag)
+
+
+def main():
+    cmd, *a = sys.argv[1:]
+    if cmd == "diagnose":
+        diagnose(*a)
+    elif cmd == "hash":
+        h = keymap(a[0]).get(a[1])
+        print(h) if h else sys.exit(3)
+    elif cmd == "unique":
+        n = sum(1 for p in patches(a[0]) if p.findtext("name") == a[1])
+        sys.exit(0 if n == 1 else 1)
+    elif cmd == "meta":
+        out = subprocess.run(
+            ["darcs", "log", "--repodir", a[0], "--xml-output", "--hash", a[1]],
+            capture_output=True, check=True, text=True,
+        ).stdout
+        p = ET.fromstring(out).find("patch")
+        print(f"{p.get('date')}\n{p.get('author')}")   # UTC yyyymmddhhmmss, exact for --pipe
+    elif cmd == "quote":
+        print(a[0].replace("\\", "\\\\").replace('"', '\\"'))
+    elif cmd == "regex":
+        print(re.escape(a[0]))
+    elif cmd == "hashes":
+        print("\n".join(p.get("hash") for p in patches(a[0])))
+    elif cmd == "runs":
+        # split a range (in the original's order) where base's order goes back: run files out.1, out.2...
+        pos = {p.get("hash"): i for i, p in enumerate(patches(a[0]))}
+        runs, last = [], None
+        for h in (l.strip() for l in open(a[1]) if l.strip()):
+            if last is None or pos[h] < last:
+                runs.append([])
+            runs[-1].append(h)
+            last = pos[h]
+        for n, run in enumerate(runs, 1):
+            open(f"{a[2]}.{n:05}", "w").write("".join(h + "\n" for h in run))
+    elif cmd == "descents":
+        # patches that come before one that preceded them in the original
+        rank = {key(p): i for i, p in enumerate(patches(a[0]))}
+        idx = [rank[key(p)] for p in patches(a[1]) if key(p) in rank]
+        n = sum(1 for x, y in zip(idx, idx[1:]) if y < x)
+        print(f"order: {n} patches out of the original's order")
+        sys.exit(1 if n and a[2] else 0)
+    elif cmd == "impact":
+        # exact, from the run itself: what each split left in the parent, and every new hash
+        mixed = [line.split("\t", 1)[0] for line in open(a[0]) if line.strip()]
+        par = {key(p): p for p in patches(a[1])}
+        print(f"{len(mixed)} mixed patches kept their changes outside {a[4]} in the parent (other halves):")
+        for k in mixed:
+            p = par[k]
+            print(f"  {p.findtext('name')}")
+            summary = p.find("summary")
+            for e in summary if summary is not None else []:
+                if e.tag == "move":
+                    print(f"      {e.get('from')} -> {e.get('to')}")
+                else:
+                    t = (e.text or "").strip()
+                    n = {c.tag: c.get("num") for c in e}
+                    lines = " ".join(f"{'-' if x == 'removed_lines' else '+'}{n[x]}" for x in ("removed_lines", "added_lines") if x in n)
+                    print(f"      {e.tag.split('_')[0][0].upper()} {t} {lines}".rstrip())
+        orig = {key(p): p.get("hash") for p in patches(a[2])}
+        new = [(orig[k], p.get("hash"), p.findtext("name")) for k, p in par.items() if k in orig and orig[k] != p.get("hash")]
+        with open(a[3], "w") as out:
+            out.writelines(f"{o}\t{n}\t{name}\n" for o, n, name in new)
+        tags = sum(1 for _, _, name in new if name.startswith("TAG "))
+        print(f"{len(new)} patches with a new hash ({tags} of them tags)")
+    elif cmd == "tree":
+        # ROOT without|only PATHS...: sorted entries (d PATH, f SHA1 PATH, l TARGET PATH),
+        # selected by exact path prefix; "only" keeps the PATHS' parent directories too
+        import hashlib, os
+        root, mode, paths = a[0], a[1], a[2:]
+        above = {d for x in paths for d in [os.path.dirname(x)] if d}
+        while True:
+            more = {os.path.dirname(d) for d in above if os.path.dirname(d)} - above
+            if not more:
+                break
+            above |= more
+        out = []
+        for dp, dns, fns in os.walk(root):
+            dns[:] = sorted(n for n in dns if not (dp == root and n == "_darcs"))
+            rel = os.path.relpath(dp, root)
+            for n in dns + sorted(fns):
+                x = n if rel == "." else f"{rel}/{n}"
+                keep = (not inside(x, paths)) if mode == "without" else (inside(x, paths) or x in above)
+                if not keep:
+                    continue
+                full = os.path.join(dp, n)
+                if os.path.islink(full):
+                    out.append(f"l {os.readlink(full)} {x}")
+                elif os.path.isdir(full):
+                    out.append(f"d {x}")
+                else:
+                    out.append(f"f {hashlib.sha1(open(full, 'rb').read()).hexdigest()} {x}")
+        print("\n".join(sorted(out)))
+    elif cmd == "replayable":
+        # names of the patches whose summary darcs marks conflict='true' or duplicate='true'
+        bad = [p.findtext("name") for p in patches(a[0])
+               if any(e.get("conflict") == "true" or e.get("duplicate") == "true" for e in p.iter())]
+        print("\n".join(bad)) if bad else None
+        sys.exit(1 if bad else 0)
+    elif cmd == "lasthash":
+        ps = patches(a[0])
+        print(ps[-1].get("hash") if ps else "")
+    elif cmd == "plan":
+        plan(*a)
+    elif cmd == "after":
+        ps = patches(a[0])
+        hs = [p.get("hash") for p in ps[tag_index(ps, a[1]) + 1 :]]
+        print("\n".join(hs)) if hs else None   # nothing, not a blank line: "hash " would match all
+    elif cmd == "taghash":
+        ps = patches(a[0])
+        print(ps[tag_index(ps, a[1])].get("hash"))
+    elif cmd == "lostorder":
+        lost = {line.strip() for line in open(a[1]) if line.strip()}
+        print("\n".join(p.findtext("name")[4:] for p in patches(a[0]) if is_tag(p) and p.findtext("name")[4:] in lost))
+    elif cmd == "dates":
+        ok = {key(p) for p in patches(a[0])}
+        fp = [p for p in patches(a[1]) if not is_tag(p)]
+        bad = [p.findtext("name") for p in fp if key(p) not in ok]
+        print(f"dates kept: {len(fp) - len(bad)}/{len(fp)} patches")
+        for n in bad[:20]:
+            print(f"   changed: {n}")
+        sys.exit(1 if bad else 0)
+    elif cmd == "tagpos":
+        # a tag is in place when every patch before it in the log was before it originally
+        rank = {key(p): i for i, p in enumerate(patches(a[0]))}
+        seen, bad = -1, False
+        for p in patches(a[1]):
+            r = rank.get(key(p), -1)
+            if is_tag(p):
+                print(f"tag {p.findtext('name')[4:]}: {'in place' if seen < r else 'AFTER later patches'}")
+                bad |= seen >= r
+            else:
+                seen = max(seen, r)
+        sys.exit(1 if bad else 0)
+    else:
+        sys.exit(f"unknown command {cmd}")
+
+
+main()
+PYTHON
+)
+
+die() {
+   printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2
+   exit 1
+}
+
+# answer darcs' "You're not AUTHOR! ... anyway?" prompts; darcs' own output goes to OUT/darcs.log
+darcs-yes() {
+   { yes y 2>/dev/null | darcs "$@" >>"$OUT/darcs.log" 2>&1 || [[ ${PIPESTATUS[1]} -eq 0 ]]; } \
+      || die "darcs $1 failed, see $OUT/darcs.log"
+}
+
+darcs-quiet() {
+   darcs "$@" >>"$OUT/darcs.log" 2>&1 || die "darcs $1 failed, see $OUT/darcs.log"
+}
+
+hash-matches() { # hash list file -> darcs match expression
+   local hashes
+   hashes=$(cat "$1")
+   # an empty "hash" match is a prefix of every hash: it would select every patch
+   [[ -n $hashes ]] && ! grep -qvE '^[0-9a-f]{40}$' <<<"$hashes" || die "internal: bad hash list in $1"
+   sed 's/^/hash /' <<<"$hashes" | paste -sd'|' | sed 's/|/ || /g'
+}
+
+# file args are relative to the cwd, not --repodir; a fresh clone prints "Creating a patch index" first
+log-xml() {
+   (cd "$1" && darcs log --xml-output "${@:2}" 2>>"$OUT/darcs.log") | sed -n '/^<changelog>/,$p'
+}
+
+py() {
+   python3 -I -c "$PY_SRC" "$@"
+}
+
+same-tree() { # MESSAGE LIST_A LIST_B: say MESSAGE when the tree lists match, else show the difference
+   if diff "$2" "$3" > "$OUT/tree.diff"; then
+      echo "$1"
+   else
+      printf 'NOT %s:\n' "$1"; head -20 "$OUT/tree.diff" | sed 's/^/  /'; return 1
+   fi
+}
+
+step() {
+   printf '%s (%d s)\n' "$*" "$SECONDS"
+}
+
+usage() {
+   printf 'Usage: %s [--prune] [--exact-order] [-y|--yes] REPO DEST PATH...  (--help for help)\n' "$SCRIPT_NAME" >&2
+   exit 2
+}
+
+# REPO is changed only through here, after every check: never left half done
+repo-unchanged() {
+   [[ $(log-xml "$REPO" --last 1 | py lasthash /dev/stdin) == $(py lasthash "$OUT/original.xml") ]] \
+      || die "REPO got new patches during the run: nothing changed, run again"
+}
+
+################################################################################
+
+[[ ${1:-} == -h || ${1:-} == --help ]] && { help; exit 0; }
+PRUNE= EXACT= YES=
+while [[ ${1:-} == -* ]]; do
+   case $1 in
+      --prune) PRUNE=1 ;;
+      --exact-order) EXACT=--exact-order ;;
+      -y|--yes) YES=1 ;;
+      *) usage ;;
+   esac
+   shift
+done
+[[ $# -ge 3 ]] || usage
+[[ -z $EXACT || -n $PRUNE ]] || die "--exact-order needs --prune"
+REPO=$(realpath "$1"); DEST=$(realpath -m "$2"); shift 2
+[[ -d $REPO/_darcs ]] || die "not a darcs repo: $REPO"
+PATHS=()
+for x; do   # relative to REPO's root, normalized: no ./, no trailing /, no ..
+   x=$(realpath -m --relative-to="$REPO" "$REPO/$x")
+   [[ $x != . && $x != .. && $x != ../* ]] || die "PATH must be inside REPO: $x"
+   [[ $x != _darcs ]] || die "PATH cannot be _darcs"
+   [[ -e $REPO/$x ]] || die "no such PATH in REPO: $x"
+   # a nested path depends on the patch that added its parent directories, outside the PATHS
+   [[ $x != */* ]] || die "PATH must be at REPO's top level: $x"
+   PATHS+=("$x")
+done
+LABEL=$(printf '%s, ' "${PATHS[@]}"); LABEL=${LABEL%, }
+[[ $DEST != "$REPO" && $DEST != "$REPO"/* ]] || die "DEST must be outside REPO"
+[[ ! -e $DEST ]] || die "DEST exists: $DEST"
+[[ -d $(dirname "$DEST") && -w $(dirname "$DEST") ]] || die "DEST's parent must be a writable directory: $(dirname "$DEST")"
+# the PATHS move by rename: a copy across file systems could fail halfway
+[[ $(stat -c %d "$REPO") == $(stat -c %d "$(dirname "$DEST")") ]] || die "DEST must be on REPO's file system"
+[[ ! -e $REPO/_darcs.new ]] || die "REPO/_darcs.new exists, left by an interrupted run: check it and remove it"
+if [[ -z $PRUNE ]]; then   # the Remove patch needs an author, found the way darcs does
+   [[ -s $REPO/_darcs/prefs/author || -n ${DARCS_EMAIL:-} || -n ${EMAIL:-} || -s ${HOME:-/nonexistent}/.darcs/author ]] \
+      || die "no darcs author configured for the Remove patch (DARCS_EMAIL, ~/.darcs/author)"
+fi
+case $(cat "$REPO/_darcs/format") in   # the child and the new REPO in REPO's own patch format
+   *darcs-3*) FORMAT=--darcs-3 ;;
+   *darcs-2*) FORMAT=--darcs-2 ;;
+   *) FORMAT=--darcs-1 ;;
+esac
+[[ -n $PRUNE && -z $YES && ! -t 0 ]] && die "--prune asks before rewriting REPO: run it in a terminal or pass --yes"
+OUT=$(mktemp -d "${TMPDIR:-/tmp}/darcs-spinoff.XXXXXX")
+trap '[[ $? -eq 0 ]] || printf "%s: work kept in %s\n" "$SCRIPT_NAME" "$OUT" >&2' EXIT
+
+step "Cloning $REPO"
+darcs-quiet clone "$REPO" "$OUT/original"   # the only darcs clone: copies inside OUT use cp -a
+cp -a "$OUT/original" "$OUT/untangled"
+cp "$OUT/original/_darcs/prefs/boring" "$OUT/boring"
+log-xml "$OUT/original" > "$OUT/original.xml"
+tracked=$(cd "$OUT/original" && darcs show files 2>>"$OUT/darcs.log")
+for x in "${PATHS[@]}"; do
+   grep -qFx "./$x" <<<"$tracked" || die "PATH not tracked by darcs: $x"
+done
+
+step "Finding the patches that touch $LABEL"
+log-xml "$OUT/untangled" --summary "${PATHS[@]}" > "$OUT/dir.xml"
+py diagnose "$OUT/dir.xml" "${PATHS[@]}" > "$OUT/mixed.tsv"   # key<TAB>name, oldest first
+printf '%d patches touch %s, %d of them mixed\n' "$(grep -c '<patch ' "$OUT/dir.xml")" "$LABEL" "$(wc -l < "$OUT/mixed.tsv")"
+
+# rebase cannot replay patches darcs marks as conflicting or duplicate: check each mixed
+# patch's dependents (what the rebase would suspend) before touching anything
+while IFS=$'\t' read -r key name; do
+   h=$(py hash "$OUT/original.xml" "$key")
+   (cd "$OUT/untangled" && darcs obliterate --dry-run --xml-output --summary --all --hash "$h" 2>>"$OUT/darcs.log") > "$OUT/deps.xml"
+   if ! py replayable "$OUT/deps.xml" > "$OUT/conflicted"; then
+      printf "%s: cannot split mixed patch '%s': %d of its dependents hold darcs conflicts or\n" "$SCRIPT_NAME" "$name" "$(wc -l < "$OUT/conflicted")" >&2
+      printf "duplicates, which rebase cannot replay (leave out the PATH this patch touches):\n" >&2
+      head -10 "$OUT/conflicted" | sed 's/^/  /' >&2
+      exit 1
+   fi
+done < "$OUT/mixed.tsv"
+rm -f "$OUT/deps.xml" "$OUT/conflicted"
+
+# one rebase for all mixed patches: suspend the oldest (its dependents follow), then unsuspend
+# each mixed patch in turn (its suspended dependencies come with it) and split it at the end
+cd "$OUT/untangled"
+while IFS=$'\t' read -r key name; do
+   step "Splitting mixed patch '$name'"
+   py unique "$OUT/original.xml" "$name" || die "patch name not unique, cannot select it: $name"
+   m="exact \"$(py quote "$name")\""
+   if h=$(py hash <(log-xml .) "$key"); then   # not suspended yet
+      meta=$(py meta . "$h")
+      darcs-yes rebase suspend --all --hash "$h"
+   else
+      meta=$(py meta "$OUT/original" "$(py hash "$OUT/original.xml" "$key")")
+   fi
+   darcs-yes rebase unsuspend --all --keep-date --match "$m"
+   darcs-yes amend --unrecord --all --keep-date --match "$m" "${PATHS[@]}"
+   printf '%s\n%s [%s]\n' "$meta" "$name" "$LABEL" | darcs-quiet record --pipe --all "${PATHS[@]}"
+done < "$OUT/mixed.tsv"
+if [[ -s $OUT/mixed.tsv ]]; then
+   darcs-yes rebase unsuspend --all --keep-date
+   suspended=$(darcs rebase log 2>/dev/null || true)
+   ! grep -q '^patch' <<<"$suspended" || die "rebase left suspended patches in $OUT/untangled"
+fi
+log-xml "$OUT/untangled" "${PATHS[@]}" > "$OUT/dir-untangled.xml"   # the child's patches
+
+step "Building the child"
+darcs-quiet init "$FORMAT" "$OUT/child"
+cp "$OUT/boring" "$OUT/child/_darcs/prefs/boring"
+cd "$OUT/child"
+py hashes "$OUT/dir-untangled.xml" > "$OUT/child.hashes"
+m=$(hash-matches "$OUT/child.hashes")   # assigned first: a die inside $() would not stop the script
+darcs-yes pull --all --matches "$m" "$OUT/untangled"
+[[ $(darcs log --count) -eq $(grep -c '<patch ' "$OUT/dir-untangled.xml") ]] || die "the child pulled patches outside $LABEL"
+
+if [[ -n $PRUNE ]]; then
+   step "Obliterating the patches of $LABEL"
+   cp -a "$OUT/untangled" "$OUT/base"
+   cd "$OUT/base"
+   darcs show tags | sort > "$OUT/tags-before"
+   for h in $(py hashes "$OUT/dir-untangled.xml" | tac); do   # newest first: an older one would drag the rest
+      darcs-yes obliterate --all --hash "$h"
+   done
+   for x in "${PATHS[@]}"; do [[ ! -e $x ]] || die "$x still present after obliterate"; done
+   comm -23 "$OUT/tags-before" <(darcs show tags | sort) > "$OUT/tags-lost"
+   log-xml . > "$OUT/base.xml"
+
+   step "Building the parent, recreating $(wc -l < "$OUT/tags-lost") tags"
+   # walk the original's tags in order: pull each range from base, then recreate or pull its tag
+   py plan "$OUT/original.xml" "$OUT/base.xml" "$OUT/tags-lost" "$OUT"
+   darcs-quiet init "$FORMAT" "$OUT/parent"
+   cd "$OUT/parent"
+   while IFS=$'\t' read -r i kind tag date author; do
+      if [[ -s $OUT/seg-$i ]]; then
+         if [[ -n $EXACT ]]; then
+            # pull applies in base's order: one pull per run of the range that base already has in order
+            py runs "$OUT/base.xml" "$OUT/seg-$i" "$OUT/run-$i"
+            for r in "$OUT/run-$i".*; do m=$(hash-matches "$r"); darcs-yes pull --all --matches "$m" "$OUT/base"; done
+         else
+            m=$(hash-matches "$OUT/seg-$i")
+            darcs-yes pull --all --matches "$m" "$OUT/base"
+         fi
+      fi
+      case $kind in
+         lost) printf '%s\n%s\n%s\n' "$date" "$author" "$tag" | darcs-quiet tag --pipe ;;
+         kept) darcs-yes pull --all --tags "^$(py regex "$tag")\$" "$OUT/base" ;;
+      esac
+   done < "$OUT/plan.tsv"
+   darcs-yes pull --all "$OUT/base"   # nothing expected: base's patches all come from the original
+   log-xml . > "$OUT/parent.xml"
+fi
+
+step "Verifying"
+fail=0
+same-tree "child tree = $LABEL of REPO" <(py tree "$OUT/original" only "${PATHS[@]}") <(py tree "$OUT/child" without) || fail=1
+if [[ -n $PRUNE ]]; then
+   for x in "${PATHS[@]}"; do [[ ! -e $OUT/parent/$x ]] || { echo "NOT gone from the parent: $x"; fail=1; }; done
+   same-tree "parent tree = REPO without $LABEL" <(py tree "$OUT/original" without "${PATHS[@]}") <(py tree "$OUT/parent" without "${PATHS[@]}") || fail=1
+   # tags newest first on copies: cut what follows the tag, compare, then drop the tag itself so
+   # the next one is the last tag (name and hash selection only see patches after the last tag)
+   cp -a "$OUT/original" "$OUT/vo"
+   cp -a "$OUT/parent" "$OUT/vn"
+   while read -r tag; do
+      for v in o:original n:parent; do
+         py after "$OUT/${v#*:}.xml" "$tag" > "$OUT/after"
+         if [[ -s $OUT/after ]]; then
+            m=$(hash-matches "$OUT/after")
+            (cd "$OUT/v${v%%:*}" && darcs-yes obliterate --all --matches "$m")
+         fi
+      done
+      same-tree "tag $tag ok" <(py tree "$OUT/vo" without "${PATHS[@]}") <(py tree "$OUT/vn" without "${PATHS[@]}") || fail=1
+      for v in o:original n:parent; do
+         (cd "$OUT/v${v%%:*}" && darcs-yes obliterate --all --hash "$(py taghash "$OUT/${v#*:}.xml" "$tag")")
+      done
+   done < <(py lostorder "$OUT/original.xml" "$OUT/tags-lost" | tac)
+   py dates "$OUT/original.xml" "$OUT/parent.xml" || fail=1
+   py tagpos "$OUT/original.xml" "$OUT/parent.xml" || fail=1
+   py descents "$OUT/original.xml" "$OUT/parent.xml" "$EXACT" || fail=1
+   rm -rf "$OUT/base" "$OUT/vo" "$OUT/vn" "$OUT/after"
+fi
+rm -f "$OUT/tree.diff"
+[[ $fail -eq 0 ]] || die "verify failed: REPO not changed"
+
+if [[ -n $PRUNE ]]; then
+   step "Impact on REPO"
+   py impact "$OUT/mixed.tsv" <(log-xml "$OUT/parent" --summary) "$OUT/original.xml" "$OUT/rehashed.tsv" "$LABEL"
+   if [[ -s $OUT/rehashed.tsv && -z $YES ]]; then
+      tags=$(grep -c $'\tTAG ' "$OUT/rehashed.tsv" || true)
+      printf '%d patches of REPO will get a new hash (%d of them tags): other clones of REPO\n' "$(wc -l < "$OUT/rehashed.tsv")" "$tags"
+      printf 'must then be replaced, not pulled into. Rewrite %s? [y/N] ' "$REPO"
+      read -r answer
+      [[ $answer == [yY]* ]] || die "nothing changed"
+   fi
+fi
+
+step "Changing $REPO"
+repo-unchanged
+cd "$REPO"
+if [[ -n $PRUNE ]]; then
+   # pending changes (adds, moves, removes, replaces, setprefs) live in _darcs and would go with it
+   [[ ! -s _darcs/patches/pending || $(tr -d ' \n' < _darcs/patches/pending) == '{}' ]] \
+      || die "REPO has pending changes (darcs whatsnew): record or revert them first"
+   backup=$REPO.bak-$(date +%F-%H%M%S)
+   cp -a --reflink=auto "$REPO" "$backup"
+   cp -a "$OUT/parent/_darcs" _darcs.new
+   rm -rf _darcs.new/prefs && cp -a _darcs/prefs _darcs.new/prefs   # remotes, author, hooks
+   [[ ! -d _darcs/spinoff ]] || cp -a _darcs/spinoff _darcs.new/
+   rm -rf _darcs && mv _darcs.new _darcs
+   mkdir -p _darcs/spinoff
+   now=$(date +%FT%T)
+   while IFS=$'\t' read -r old new name; do   # printf, not sed: PATHS may hold any character
+      printf '%s\t%s\t%s\t%s\t%s\n' "$now" "$LABEL" "$old" "$new" "$name"
+   done < "$OUT/rehashed.tsv" >> _darcs/spinoff/rehashed.tsv
+fi
+mkdir "$DEST"
+for x in "${PATHS[@]}"; do mv "$REPO/$x" "$DEST/$x"; done   # untracked files in them go along
+cp -a "$OUT/child/_darcs" "$DEST/_darcs"
+if [[ -z $PRUNE ]]; then   # the PATHS are gone from the tree: record that, or put them back
+   if ! darcs record --all -m "Remove $LABEL, spun off to their own repo" "${PATHS[@]}" </dev/null >>"$OUT/darcs.log" 2>&1; then
+      for x in "${PATHS[@]}"; do mv "$DEST/$x" "$REPO/$x"; done
+      rm -rf "$DEST"
+      die "darcs record failed, REPO put back as it was: see $OUT/darcs.log"
+   fi
+fi
+
+rm -rf "$OUT"
+step "Done"
+echo "child: $DEST$( (cd "$DEST" && darcs whatsnew -s >/dev/null 2>&1) && echo ' (with the unrecorded changes the PATHS had)')"
+if [[ -n $PRUNE ]]; then
+   echo "REPO pruned; the original is in $backup, old -> new hashes in $REPO/_darcs/spinoff/rehashed.tsv"
+else
+   echo "REPO: last patch 'Remove $LABEL, spun off to their own repo'; every hash kept"
+fi
