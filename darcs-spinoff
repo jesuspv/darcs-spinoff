@@ -69,6 +69,13 @@ def patches(path):
     return list(reversed(ET.fromstring(text).findall("patch")))
 
 
+def emit(xs):
+    """One item per line; nothing at all for no items (a blank line would read as an empty
+    item: an empty tag name, or "hash " matching every patch)."""
+    for x in xs:
+        print(x)
+
+
 def key(p):
     return json.dumps([p.get("author"), p.get("date"), p.findtext("name")])
 
@@ -159,7 +166,7 @@ def main():
     elif cmd == "regex":
         print(re.escape(a[0]))
     elif cmd == "hashes":
-        print("\n".join(p.get("hash") for p in patches(a[0])))
+        emit(p.get("hash") for p in patches(a[0]))
     elif cmd == "runs":
         # split a range (in the original's order) where base's order goes back: run files out.1, out.2...
         pos = {p.get("hash"): i for i, p in enumerate(patches(a[0]))}
@@ -228,12 +235,12 @@ def main():
                     out.append(f"d {x}")
                 else:
                     out.append(f"f {hashlib.sha1(open(full, 'rb').read()).hexdigest()} {x}")
-        print("\n".join(sorted(out)))
+        emit(sorted(out))
     elif cmd == "replayable":
         # names of the patches whose summary darcs marks conflict='true' or duplicate='true'
         bad = [p.findtext("name") for p in patches(a[0])
                if any(e.get("conflict") == "true" or e.get("duplicate") == "true" for e in p.iter())]
-        print("\n".join(bad)) if bad else None
+        emit(bad)
         sys.exit(1 if bad else 0)
     elif cmd == "lasthash":
         ps = patches(a[0])
@@ -243,13 +250,13 @@ def main():
     elif cmd == "after":
         ps = patches(a[0])
         hs = [p.get("hash") for p in ps[tag_index(ps, a[1]) + 1 :]]
-        print("\n".join(hs)) if hs else None   # nothing, not a blank line: "hash " would match all
+        emit(hs)
     elif cmd == "taghash":
         ps = patches(a[0])
         print(ps[tag_index(ps, a[1])].get("hash"))
     elif cmd == "lostorder":
         lost = {line.strip() for line in open(a[1]) if line.strip()}
-        print("\n".join(p.findtext("name")[4:] for p in patches(a[0]) if is_tag(p) and p.findtext("name")[4:] in lost))
+        emit(p.findtext("name")[4:] for p in patches(a[0]) if is_tag(p) and p.findtext("name")[4:] in lost)
     elif cmd == "dates":
         ok = {key(p) for p in patches(a[0])}
         fp = [p for p in patches(a[1]) if not is_tag(p)]
