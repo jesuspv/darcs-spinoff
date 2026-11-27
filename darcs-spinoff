@@ -9,14 +9,14 @@ help() {
 darcs-spinoff - git subtree split mimic for darcs, optionally pruning the parent's history
 
 Usage:
-  darcs-spinoff [--prune] [--exact-order] [-y|--yes] REPO DEST PATH...
+  darcs-spinoff [--prune] [--exact-order] [-y|--yes] REPO DEST [PATH...]
   darcs-spinoff --help
 
-PATH: a file or directory at REPO's top level. Builds in DEST a new repo, the spinoff,
-holding the PATHS with their whole history and nothing else (no tags: REPO's tags are
-versions of the whole REPO), and takes the PATHS out of REPO. Everything is built and
-checked in a temporary directory first (kept if the run fails); REPO changes only at the
-end, and only if it got no new patch meanwhile.
+PATH: a file or directory at REPO's top level; DEST's name when none is given. Builds in
+DEST a new repo, the spinoff, holding the PATHS with their whole history and nothing else
+(no tags: REPO's tags are versions of the whole REPO), and takes the PATHS out of REPO.
+Everything is built and checked in a temporary directory first (kept if the run fails);
+REPO changes only at the end, and only if it got no new patch meanwhile.
 
 Modes:
   default   REPO gets one more patch, "Remove PATHS, spun off to their own repo": every
@@ -462,7 +462,7 @@ tick-stop() { # [DURATION]: end the ticking line, with DURATION when the step is
 }
 
 usage() {
-   printf 'Usage: %s [--prune] [--exact-order] [-y|--yes] REPO DEST PATH...  (--help for help)\n' "$SCRIPT_NAME" >&2
+   printf 'Usage: %s [--prune] [--exact-order] [-y|--yes] REPO DEST [PATH...]  (--help for help)\n' "$SCRIPT_NAME" >&2
    exit 2
 }
 
@@ -485,9 +485,10 @@ while [[ ${1:-} == -* ]]; do
    esac
    shift
 done
-[[ $# -ge 3 ]] || usage
+[[ $# -ge 2 ]] || usage
 [[ -z $EXACT || -n $PRUNE ]] || die "--exact-order needs --prune"
 REPO=$(realpath "$1"); DEST=$(realpath -m "$2"); shift 2
+[[ $# -gt 0 ]] || set -- "$(basename "$DEST")"   # no PATH: the one DEST is named after
 [[ -d $REPO/_darcs ]] || die "not a darcs repo: $REPO"
 PATHS=()
 for x; do   # relative to REPO's root, normalized: no ./, no trailing /, no ..

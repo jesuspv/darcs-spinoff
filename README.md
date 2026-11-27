@@ -10,14 +10,14 @@ From `darcs-spinoff --help`:
 darcs-spinoff - git subtree split mimic for darcs, optionally pruning the parent's history
 
 Usage:
-  darcs-spinoff [--prune] [--exact-order] [-y|--yes] REPO DEST PATH...
+  darcs-spinoff [--prune] [--exact-order] [-y|--yes] REPO DEST [PATH...]
   darcs-spinoff --help
 
-PATH: a file or directory at REPO's top level. Builds in DEST a new repo, the spinoff,
-holding the PATHS with their whole history and nothing else (no tags: REPO's tags are
-versions of the whole REPO), and takes the PATHS out of REPO. Everything is built and
-checked in a temporary directory first (kept if the run fails); REPO changes only at the
-end, and only if it got no new patch meanwhile.
+PATH: a file or directory at REPO's top level; DEST's name when none is given. Builds in
+DEST a new repo, the spinoff, holding the PATHS with their whole history and nothing else
+(no tags: REPO's tags are versions of the whole REPO), and takes the PATHS out of REPO.
+Everything is built and checked in a temporary directory first (kept if the run fails);
+REPO changes only at the end, and only if it got no new patch meanwhile.
 
 Modes:
   default   REPO gets one more patch, "Remove PATHS, spun off to their own repo": every
