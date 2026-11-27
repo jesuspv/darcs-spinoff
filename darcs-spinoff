@@ -287,6 +287,7 @@ PYTHON
 )
 
 die() {
+   tick-stop
    printf '%s: %s\n' "$SCRIPT_NAME" "$*" >&2
    exit 1
 }
@@ -319,6 +320,7 @@ py() {
 }
 
 same-tree() { # MESSAGE LIST_A LIST_B: say MESSAGE when the tree lists match, else show the difference
+   tick-stop
    if diff "$2" "$3" > "$OUT/tree.diff"; then
       echo "$1"
    else
@@ -326,8 +328,29 @@ same-tree() { # MESSAGE LIST_A LIST_B: say MESSAGE when the tree lists match, el
    fi
 }
 
+# a step's line, on a terminal ticking its elapsed time until the next step (which then
+# freezes it with the step's duration) or until the step prints something (no duration)
+STEP= STEP_START=0 TICK_PID=
 step() {
-   printf '%s (%d s)\n' "$*" "$SECONDS"
+   tick-stop "$((SECONDS - STEP_START)) s"
+   STEP=$* STEP_START=$SECONDS
+   if [[ -t 1 ]]; then
+      ( while :; do
+           t=$((SECONDS - STEP_START))
+           printf '\r\033[K%s... %d:%02d' "$STEP" $((t / 60)) $((t % 60))
+           sleep 1
+        done ) &
+      TICK_PID=$!
+   else
+      printf '%s (%d s)\n' "$STEP" "$SECONDS"   # logs: elapsed since the start
+   fi
+}
+
+tick-stop() { # [DURATION]: end the ticking line, with DURATION when the step is over
+   [[ -n $TICK_PID ]] || return 0
+   kill "$TICK_PID" 2>/dev/null; wait "$TICK_PID" 2>/dev/null || true
+   TICK_PID=
+   if [[ -n ${1:-} ]]; then printf '\r\033[K%s (%s)\n' "$STEP" "$1"; else printf '\r\033[K%s\n' "$STEP"; fi
 }
 
 usage() {
@@ -386,7 +409,7 @@ case $(cat "$REPO/_darcs/format") in   # the spinoff and the new REPO in REPO's 
 esac
 [[ -n $PRUNE && -z $YES && ! -t 0 ]] && die "--prune asks before rewriting REPO: run it in a terminal or pass --yes"
 OUT=$(mktemp -d "${TMPDIR:-/tmp}/darcs-spinoff.XXXXXX")
-trap '[[ $? -eq 0 ]] || printf "%s: work kept in %s\n" "$SCRIPT_NAME" "$OUT" >&2' EXIT
+trap 'rc=$?; tick-stop; [[ $rc -eq 0 ]] || printf "%s: work kept in %s\n" "$SCRIPT_NAME" "$OUT" >&2' EXIT
 
 step "Cloning $REPO"
 darcs-quiet clone "$REPO" "$OUT/original"   # the only darcs clone: copies inside OUT use cp -a
@@ -401,6 +424,7 @@ done
 step "Finding the patches that touch $LABEL"
 log-xml "$OUT/untangled" --summary "${PATHS[@]}" > "$OUT/dir.xml"
 py diagnose "$OUT/dir.xml" "${PATHS[@]}" > "$OUT/mixed.tsv"   # key<TAB>name, oldest first
+tick-stop
 printf '%d patches touch %s, %d of them mixed\n' "$(grep -c '<patch ' "$OUT/dir.xml")" "$LABEL" "$(wc -l < "$OUT/mixed.tsv")"
 
 # rebase cannot replay patches darcs marks as conflicting or duplicate: check each mixed
@@ -522,6 +546,7 @@ rm -f "$OUT/tree.diff"
 
 if [[ -n $PRUNE ]]; then
    step "Impact on REPO"
+   tick-stop
    py impact "$OUT/mixed.tsv" <(log-xml "$OUT/parent" --summary) "$OUT/original.xml" "$OUT/rehashed.tsv" "$LABEL"
    if [[ -s $OUT/rehashed.tsv && -z $YES ]]; then
       tags=$(grep -c $'\tTAG ' "$OUT/rehashed.tsv" || true)
@@ -564,6 +589,7 @@ fi
 
 rm -rf "$OUT"
 step "Done"
+tick-stop "$((SECONDS - STEP_START)) s"
 echo "spinoff: $DEST$( (cd "$DEST" && darcs whatsnew -s >/dev/null 2>&1) && echo ' (with the unrecorded changes the PATHS had)')"
 if [[ -n $PRUNE ]]; then
    echo "REPO pruned; the original is in $backup, old -> new hashes in $REPO/_darcs/spinoff/rehashed.tsv"
