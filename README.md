@@ -36,8 +36,9 @@ Options:
                  tags (one more pull per run of patches the rebase left in order)
   -y, --yes      with --prune, rewrite REPO without asking
 
-The PATHS move to DEST as they are, untracked files included; the spinoff keeps them at
-the same paths.
+The spinoff's patches are REPO's, replayed: same names, authors, dates and comments, moves
+and replaces kept, restricted to the PATHS. The PATHS move to DEST as they are, untracked
+files included; the spinoff keeps them at the same paths.
 
 Guarantees (checked before REPO changes; exit status 0 only when all hold):
   - spinoff tree == the PATHS of REPO
@@ -74,8 +75,8 @@ PATHS patch get new hashes, recreated with their name and date.
 - **mixed patch**: a patch touching the PATHS and something else, split into its
   **PATHS half** and its **other half**.
 - **dependents**: the later patches that do not commute past a given patch.
-- **untangled**: a copy of REPO with every mixed patch split, so no patch
-  crosses the PATHS' boundary.
+- **untangled**: with `--prune`, a copy of REPO with every mixed patch split,
+  so no patch crosses the PATHS' boundary.
 - **spinoff**: the new repo in DEST, with the PATHS' patches only, and no tags:
   a darcs tag stands for the whole repo and depends on every earlier patch, so
   REPO's tags would drag REPO's whole history along, and would name versions of
@@ -85,18 +86,23 @@ PATHS patch get new hashes, recreated with their name and date.
 
 ## How it works
 
-1. **Untangle** a copy of REPO in a single `darcs rebase`: `suspend --hash` the
-   oldest mixed patch (its dependents follow), then for each mixed patch P in
-   order, unsuspend P (its suspended dependencies come with it),
-   `amend --unrecord` the PATHS half and record it as `NAME [PATHS]` with P's
-   date and author; unsuspend the rest at the end. The other half keeps P's
-   name, date and author, so the tags still contain it.
-2. **Build the spinoff** in an empty repo by pulling the PATHS' patches from the
-   untangled copy. A plain `darcs pull --matches 'touch PATH'` from REPO cannot
-   do it: each mixed patch would come whole, with everything it depends on,
-   which can be most of REPO.
-3. With `--prune`, **obliterate** the PATHS' patches, newest first, on another
-   copy of the untangled one, then **build the new REPO** in an empty repo,
+1. **Build the spinoff** by replaying, oldest first, each patch touching the
+   PATHS into an empty repo: read its primitive changes in darcs's own format
+   (`darcs log -v --machine-readable --hash P`), apply the ones inside the PATHS
+   (`addfile`, `adddir`, `rmfile`, `rmdir`, `move` through `darcs move`, `hunk`
+   by editing the file, `replace` through `darcs replace`, `binary` by taking the
+   file from `darcs show contents --hash P`), then `darcs record --pipe` with P's
+   name, author, date and comment. A plain `darcs pull --matches 'touch PATH'`
+   from REPO cannot do it: each mixed patch would come whole, with everything it
+   depends on, which can be most of REPO.
+2. With `--prune`, **untangle** a copy of REPO in a single `darcs rebase`:
+   `suspend --hash` the oldest mixed patch (its dependents follow), then for
+   each mixed patch P in order, unsuspend P (its suspended dependencies come
+   with it), `amend --unrecord` the PATHS half and record it as `NAME [PATHS]`
+   with P's date and author; unsuspend the rest at the end. The other half keeps
+   P's name, date and author, so the tags still contain it.
+3. With `--prune`, **obliterate** the PATHS' patches, newest first, on a copy of
+   the untangled repo, then **build the new REPO** in an empty repo,
    walking the original's tags in order: pull the patches of each range, then
    recreate the tag with `darcs tag --pipe` (its original date and author) or
    pull it if it was not lost. Each tag lands after its range, as a changelog
@@ -110,10 +116,12 @@ PATHS patch get new hashes, recreated with their name and date.
    the PATHS to DEST and give DEST the spinoff's `_darcs`. Only `_darcs` is
    swapped, so the files darcs does not track stay where they are.
 
-Run time grows with the number of patches after the oldest mixed one (the
-rebase) and, with `--prune`, with the size of the history (each pull reads it).
-At its peak the temporary directory holds 6 copies of REPO with `--prune`, 3
-without; copies inside it are `cp -a`, so the only `darcs clone` is the first.
+Without `--prune` run time grows with the number of patches touching the PATHS
+(one replay each). `--prune` adds the rebase, which grows with the patches after
+the oldest mixed one, and the rebuild, which grows with the size of the history
+(each pull reads it). At its peak the temporary directory holds 6 copies of
+REPO with `--prune`, 1 without; copies inside it are `cp -a`, so the only
+`darcs clone` is the first.
 
 ## After the run
 
@@ -153,12 +161,14 @@ Checked before anything is built, unless noted:
   remove it.
 - The spinoff and the new REPO keep REPO's patch format (darcs-1, -2 or -3).
 - A move across the PATHS' boundary aborts the run.
-- So does a mixed patch whose dependents include patches darcs marks as
-  conflicting or duplicate (old merges): rebase cannot replay them. A PATH that
-  was in the repo's first patch usually hits this, since every later patch
-  depends on it. The check runs before anything is built.
-- A mixed patch whose name is not unique in REPO aborts too: rebase selects
-  patches by name.
+- So does a patch of the PATHS that darcs marks as conflicting or duplicate (old
+  merges): replaying it would apply its change twice.
+- `--prune` only: a mixed patch whose dependents include such patches aborts,
+  since rebase cannot replay them; a PATH that was in the repo's first patch
+  usually hits this, since every later patch depends on it, and the spinoff is
+  still possible without `--prune`. So does a mixed patch whose name is not
+  unique in REPO: rebase selects patches by name. Both are checked before the
+  rebase.
 
 ## Darcs gotchas behind the code
 
@@ -177,6 +187,14 @@ Checked before anything is built, unless noted:
   their XML summary fails with `We have conflicts!` and leaves conflict markers
   in the working tree. `darcs obliterate --dry-run --xml-output --hash P` lists
   P's dependents in a second or two, which is how the run checks beforehand.
+- `darcs add --boring` writes each add twice into the pending patch (darcs
+  2.18.5), and the recorded patch is broken (`darcs check`: `Found broken
+  patches`). The spinoff is built with an empty `boring`, REPO's copied after.
+- `darcs log -v --machine-readable` gives a patch's primitives in darcs's own
+  format (paths with `\32\` for spaces, comments inside the `[...]` header), but
+  without binary contents; darcs-3 adds a `hash N ...` line before each
+  primitive. `DARCS_DONT_ESCAPE_ANYTHING=1` keeps lines as they are. `darcs diff`
+  goes through the user's diff command and is no use for this.
 - `darcs log --xml-output`: a fresh clone prints `Creating a patch index` to
   stdout first, comments may hold unescaped control chars (a NUL), and file
   arguments resolve against the cwd, not `--repodir`. `darcs show tags` takes no

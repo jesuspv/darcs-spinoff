@@ -35,8 +35,9 @@ Options:
                  tags (one more pull per run of patches the rebase left in order)
   -y, --yes      with --prune, rewrite REPO without asking
 
-The PATHS move to DEST as they are, untracked files included; the spinoff keeps them at
-the same paths.
+The spinoff's patches are REPO's, replayed: same names, authors, dates and comments, moves
+and replaces kept, restricted to the PATHS. The PATHS move to DEST as they are, untracked
+files included; the spinoff keeps them at the same paths.
 
 Guarantees (checked before REPO changes; exit status 0 only when all hold):
   - spinoff tree == the PATHS of REPO
@@ -139,6 +140,110 @@ def plan(orig, base, lost, work):
                 kind = "lost" if tag in lost else "kept"
                 out.write(f"{i}\t{kind}\t{tag}\t{p.get('date')}\t{p.get('author')}\n")
             seg, i = [], i + 1
+
+
+def replay(src, dest, hashes, log, *paths):
+    """Rebuild the PATHS' patches in DEST, oldest first, by applying each one's primitive
+    changes inside the PATHS (darcs's own patch format) and recording them with the original
+    name, author, date and comment: no rebase, so old duplicates elsewhere do not matter."""
+    import os
+    out = open(log, "ab")
+
+    def darcs(*args, cwd=dest, capture=False):
+        r = subprocess.run(["darcs", *args], cwd=cwd, stdout=subprocess.PIPE if capture else out,
+                           stderr=out, env={**os.environ, "DARCS_DONT_ESCAPE_ANYTHING": "1"})
+        if r.returncode:
+            sys.exit(f"darcs {args[0]} failed while replaying, see {log}")
+        return r.stdout
+
+    def decode(x):   # ./a\32\b -> a b
+        return re.sub(rb"\\(\d+)\\", lambda m: bytes([int(m.group(1))]), x).decode("utf-8", "surrogateescape").removeprefix("./")
+
+    def ours(x):
+        return inside(x, paths)
+
+    count = 0
+    for h in (l.strip() for l in open(hashes) if l.strip()):
+        text = darcs("log", "-v", "--machine-readable", "--hash", h, cwd=src, capture=True)
+        lines = text.split(b"\n")
+        end = next(i for i, l in enumerate(lines) if l.startswith(b"]"))
+        name = lines[0][1:].decode("utf-8", "surrogateescape")
+        author, _, date = lines[1].decode("utf-8", "surrogateescape").rpartition("*")
+        author = author.rstrip("*-")
+        comment = [l[1:].decode("utf-8", "surrogateescape") for l in lines[2:end]
+                   if not l.startswith(b" Ignore-this:")]
+        body = [lines[end][2:]] + lines[end + 1 :]
+        prims, i = [], 0
+        while i < len(body):
+            l = body[i]
+            i += 1
+            if l.strip() in (b"", b"{", b"}"):
+                continue
+            word, _, rest = l.partition(b" ")
+            if word == b"hash":   # darcs-3: the next change's identity; recording makes a new one
+                continue
+            if word == b"hunk":
+                f, _, n = rest.rpartition(b" ")
+                old, new = [], []
+                while i < len(body) and body[i][:1] in (b"-", b"+"):
+                    (old if body[i][:1] == b"-" else new).append(body[i][1:])
+                    i += 1
+                prims.append(("hunk", decode(f), int(n), old, new))
+            elif word in (b"addfile", b"adddir", b"rmfile", b"rmdir", b"binary"):
+                prims.append((word.decode(), decode(rest)))
+            elif word == b"move":
+                a_, b_ = rest.split(b" ")
+                prims.append(("move", decode(a_), decode(b_)))
+            elif word == b"replace":
+                f, chars, old, new = rest.rsplit(b" ", 3)
+                prims.append(("replace", decode(f), chars.decode()[1:-1], old.decode(), new.decode()))
+            elif word == b"changepref":
+                i += 2   # preference name, old and new value: not part of the PATHS
+            else:
+                sys.exit(f"cannot replay '{name}': unknown change '{l.decode(errors='replace')[:60]}'")
+        for pr in prims:
+            kind, f = pr[0], pr[1]
+            if not ours(f):
+                continue
+            full = os.path.join(dest, f)
+            if kind == "adddir":
+                os.mkdir(full)
+                darcs("add", "--reserved-ok", f)   # not --boring: darcs 2.18 then adds twice
+            elif kind == "addfile":
+                open(full, "wb").close()
+                darcs("add", "--reserved-ok", f)
+            elif kind in ("rmfile", "rmdir"):
+                darcs("remove", f)
+                os.remove(full) if kind == "rmfile" else os.rmdir(full)
+            elif kind == "move":
+                darcs("move", f, pr[2])
+            elif kind == "hunk":
+                _, _, n, old, new = pr
+                data = open(full, "rb").read().split(b"\n")
+                if data[n - 1 : n - 1 + len(old)] != old:
+                    sys.exit(f"cannot replay '{name}': {f} line {n} does not hold what it removes")
+                data[n - 1 : n - 1 + len(old)] = new
+                open(full, "wb").write(b"\n".join(data))
+            elif kind == "replace":
+                darcs("replace", f"--token-chars=[{pr[2]}]", pr[3], pr[4], f)
+            elif kind == "binary":
+                # the log omits binary contents: take the file as the patch left it
+                last = f
+                for q in prims[prims.index(pr) + 1 :]:
+                    if q[0] == "move" and q[1] == last:
+                        last = q[2]
+                open(full, "wb").write(darcs("show", "contents", "--hash", h, last, cwd=src, capture=True))
+        r = subprocess.run(["darcs", "whatsnew", "--summary"], cwd=dest, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if r.returncode:   # its PATHS changes cancel out
+            print(f"  nothing left to record in '{name}'")
+            continue
+        meta = f"{date}\n{author}\n{name}\n" + "".join(c + "\n" for c in comment)
+        r = subprocess.run(["darcs", "record", "--pipe", "--all"], cwd=dest, input=meta.encode("utf-8", "surrogateescape"),
+                           stdout=out, stderr=out)
+        if r.returncode:
+            sys.exit(f"darcs record failed while replaying '{name}', see {log}")
+        count += 1
+    print(count)
 
 
 def tag_index(ps, tag):
@@ -246,6 +351,8 @@ def main():
     elif cmd == "lasthash":
         ps = patches(a[0])
         print(ps[-1].get("hash") if ps else "")
+    elif cmd == "replay":
+        replay(*a)
     elif cmd == "plan":
         plan(*a)
     elif cmd == "after":
@@ -414,7 +521,6 @@ trap 'rc=$?; tick-stop; [[ $rc -eq 0 ]] || printf "%s: work kept in %s\n" "$SCRI
 
 step "Cloning $REPO"
 darcs-quiet clone "$REPO" "$OUT/original"   # the only darcs clone: copies inside OUT use cp -a
-cp -a "$OUT/original" "$OUT/untangled"
 cp "$OUT/original/_darcs/prefs/boring" "$OUT/boring"
 log-xml "$OUT/original" > "$OUT/original.xml"
 tracked=$(cd "$OUT/original" && darcs show files 2>>"$OUT/darcs.log")
@@ -423,59 +529,71 @@ for x in "${PATHS[@]}"; do
 done
 
 step "Finding the patches that touch $LABEL"
-log-xml "$OUT/untangled" --summary "${PATHS[@]}" > "$OUT/dir.xml"
+log-xml "$OUT/original" --summary "${PATHS[@]}" > "$OUT/dir.xml"
 py diagnose "$OUT/dir.xml" "${PATHS[@]}" > "$OUT/mixed.tsv"   # key<TAB>name, oldest first
 tick-stop
 printf '%d patches touch %s, %d of them mixed\n' "$(grep -c '<patch ' "$OUT/dir.xml")" "$LABEL" "$(wc -l < "$OUT/mixed.tsv")"
-
-# rebase cannot replay patches darcs marks as conflicting or duplicate: check each mixed
-# patch's dependents (what the rebase would suspend) before touching anything
-while IFS=$'\t' read -r key name; do
-   h=$(py hash "$OUT/original.xml" "$key")
-   (cd "$OUT/untangled" && darcs obliterate --dry-run --xml-output --summary --all --hash "$h" 2>>"$OUT/darcs.log") > "$OUT/deps.xml"
-   rc=0; py replayable "$OUT/deps.xml" > "$OUT/conflicted" || rc=$?
-   [[ $rc -eq 0 || $rc -eq 3 ]] || die "internal: checking the dependents of '$name' failed"
-   if [[ $rc -eq 3 ]]; then
-      printf "%s: cannot split mixed patch '%s': %d of its dependents hold darcs conflicts or\n" "$SCRIPT_NAME" "$name" "$(wc -l < "$OUT/conflicted")" >&2
-      printf "duplicates, which rebase cannot replay (leave out the PATH this patch touches):\n" >&2
-      head -10 "$OUT/conflicted" | sed 's/^/  /' >&2
-      exit 1
-   fi
-done < "$OUT/mixed.tsv"
-rm -f "$OUT/deps.xml" "$OUT/conflicted"
-
-# one rebase for all mixed patches: suspend the oldest (its dependents follow), then unsuspend
-# each mixed patch in turn (its suspended dependencies come with it) and split it at the end
-cd "$OUT/untangled"
-while IFS=$'\t' read -r key name; do
-   step "Splitting mixed patch '$name'"
-   py unique "$OUT/original.xml" "$name" || die "patch name not unique, cannot select it: $name"
-   m="exact \"$(py quote "$name")\""
-   if h=$(py hash <(log-xml .) "$key"); then   # not suspended yet
-      meta=$(py meta . "$h")
-      darcs-yes rebase suspend --all --hash "$h"
-   else
-      meta=$(py meta "$OUT/original" "$(py hash "$OUT/original.xml" "$key")")
-   fi
-   darcs-yes rebase unsuspend --all --keep-date --match "$m"
-   darcs-yes amend --unrecord --all --keep-date --match "$m" "${PATHS[@]}"
-   printf '%s\n%s [%s]\n' "$meta" "$name" "$LABEL" | darcs-quiet record --pipe --all "${PATHS[@]}"
-done < "$OUT/mixed.tsv"
-if [[ -s $OUT/mixed.tsv ]]; then
-   darcs-yes rebase unsuspend --all --keep-date
-   suspended=$(darcs rebase log 2>/dev/null || true)
-   ! grep -q '^patch' <<<"$suspended" || die "rebase left suspended patches in $OUT/untangled"
+# replaying a patch darcs marks as conflicting or duplicate would apply its change twice
+rc=0; py replayable "$OUT/dir.xml" > "$OUT/conflicted" || rc=$?
+[[ $rc -eq 0 || $rc -eq 3 ]] || die "internal: checking the PATHS' patches failed"
+if [[ $rc -eq 3 ]]; then
+   printf "%s: %d patches of the PATHS hold darcs conflicts or duplicates, which cannot be replayed:\n" "$SCRIPT_NAME" "$(wc -l < "$OUT/conflicted")" >&2
+   head -10 "$OUT/conflicted" | sed 's/^/  /' >&2
+   exit 1
 fi
-log-xml "$OUT/untangled" "${PATHS[@]}" > "$OUT/dir-untangled.xml"   # the spinoff's patches
 
 step "Building the spinoff"
 darcs-quiet init "$FORMAT" "$OUT/spinoff"
+: > "$OUT/spinoff/_darcs/prefs/boring"   # REPO's boring comes after: it would refuse tracked files
+py hashes "$OUT/dir.xml" > "$OUT/spinoff.hashes"
+replayed=$(py replay "$OUT/original" "$OUT/spinoff" "$OUT/spinoff.hashes" "$OUT/darcs.log" "${PATHS[@]}")
 cp "$OUT/boring" "$OUT/spinoff/_darcs/prefs/boring"
-cd "$OUT/spinoff"
-py hashes "$OUT/dir-untangled.xml" > "$OUT/spinoff.hashes"
-m=$(hash-matches "$OUT/spinoff.hashes")   # assigned first: a die inside $() would not stop the script
-darcs-yes pull --all --matches "$m" "$OUT/untangled"
-[[ $(darcs log --count) -eq $(grep -c '<patch ' "$OUT/dir-untangled.xml") ]] || die "the spinoff pulled patches outside $LABEL"
+tick-stop
+grep -v '^[0-9]*$' <<<"$replayed" || true
+[[ $(cd "$OUT/spinoff" && darcs log --count) -eq $(tail -1 <<<"$replayed") ]] || die "internal: the spinoff's patch count is off"
+
+if [[ -n $PRUNE ]]; then
+   cp -a "$OUT/original" "$OUT/untangled"
+   # rebase cannot replay patches darcs marks as conflicting or duplicate: check each mixed
+   # patch's dependents (what the rebase would suspend) before touching anything
+   while IFS=$'\t' read -r key name; do
+      h=$(py hash "$OUT/original.xml" "$key")
+      (cd "$OUT/untangled" && darcs obliterate --dry-run --xml-output --summary --all --hash "$h" 2>>"$OUT/darcs.log") > "$OUT/deps.xml"
+      rc=0; py replayable "$OUT/deps.xml" > "$OUT/conflicted" || rc=$?
+      [[ $rc -eq 0 || $rc -eq 3 ]] || die "internal: checking the dependents of '$name' failed"
+      if [[ $rc -eq 3 ]]; then
+         printf "%s: --prune cannot split mixed patch '%s': %d of its dependents hold darcs conflicts or\n" "$SCRIPT_NAME" "$name" "$(wc -l < "$OUT/conflicted")" >&2
+         printf "duplicates, which rebase cannot replay (without --prune the spinoff is still possible):\n" >&2
+         head -10 "$OUT/conflicted" | sed 's/^/  /' >&2
+         exit 1
+      fi
+   done < "$OUT/mixed.tsv"
+   rm -f "$OUT/deps.xml" "$OUT/conflicted"
+
+   # one rebase for all mixed patches: suspend the oldest (its dependents follow), then unsuspend
+   # each mixed patch in turn (its suspended dependencies come with it) and split it at the end
+   cd "$OUT/untangled"
+   while IFS=$'\t' read -r key name; do
+      step "Splitting mixed patch '$name'"
+      py unique "$OUT/original.xml" "$name" || die "patch name not unique, cannot select it: $name"
+      m="exact \"$(py quote "$name")\""
+      if h=$(py hash <(log-xml .) "$key"); then   # not suspended yet
+         meta=$(py meta . "$h")
+         darcs-yes rebase suspend --all --hash "$h"
+      else
+         meta=$(py meta "$OUT/original" "$(py hash "$OUT/original.xml" "$key")")
+      fi
+      darcs-yes rebase unsuspend --all --keep-date --match "$m"
+      darcs-yes amend --unrecord --all --keep-date --match "$m" "${PATHS[@]}"
+      printf '%s\n%s [%s]\n' "$meta" "$name" "$LABEL" | darcs-quiet record --pipe --all "${PATHS[@]}"
+   done < "$OUT/mixed.tsv"
+   if [[ -s $OUT/mixed.tsv ]]; then
+      darcs-yes rebase unsuspend --all --keep-date
+      suspended=$(darcs rebase log 2>/dev/null || true)
+      ! grep -q '^patch' <<<"$suspended" || die "rebase left suspended patches in $OUT/untangled"
+   fi
+   log-xml "$OUT/untangled" "${PATHS[@]}" > "$OUT/dir-untangled.xml"   # what to obliterate
+fi
 
 if [[ -n $PRUNE ]]; then
    step "Obliterating the patches of $LABEL"
